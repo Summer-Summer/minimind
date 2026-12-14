@@ -62,6 +62,34 @@ def calculate_rewards(prompts, responses, reward_model):
     return rewards
 
 
+def per_sequence_loss(per_token_logps, old_per_token_logps, ref_per_token_logps, advantages, completion_mask):
+    kl_div = ref_per_token_logps - per_token_logps
+    per_token_kl = torch.exp(kl_div) - kl_div - 1  # [N, R]
+    ratio = torch.exp(per_token_logps - old_per_token_logps)  # [N, R]
+    if args.loss_type == "cispo":
+        clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
+        per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
+    else:
+        clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
+        per_token_loss1 = ratio * advantages.unsqueeze(1)
+        per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
+        per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+    return (per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)  # [N]
+
+
+def policy_token_logps(input_ids, attention_mask, logp_pos):
+    with autocast_ctx:
+        res = model(input_ids, attention_mask=attention_mask)
+        aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
+        per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+    return per_token_logps, aux_loss
+
+
+@torch.no_grad()
+def ref_token_logps(input_ids, attention_mask, logp_pos):
+    return F.log_softmax(ref_model(input_ids, attention_mask=attention_mask).logits[:, :-1, :], dim=-1).gather(2, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+
+
 def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model, start_step=0, wandb=None, use_sglang=False):
     for step, batch in enumerate(loader, start=start_step + 1):
         prompts = batch['prompt']  # list[str], length B
@@ -89,13 +117,16 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
 
         rewards = calculate_rewards(prompts, completions, reward_model).to(args.device)  # [B*num_gen]
 
-        with autocast_ctx:
-            res = model(outputs, attention_mask=full_mask)
-            aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
-            per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+        grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
+        mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
+        std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
+        advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
 
-        with torch.no_grad():
-            ref_per_token_logps = F.log_softmax(ref_model(outputs, attention_mask=full_mask).logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+        completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
+        is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
+        eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
+        eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
+        completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
 
         if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
             for i in range(len(prompts)):
@@ -112,31 +143,35 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
                     Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
                 Logger('='*100)
 
-        grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
-        mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
-        std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
-        advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
-
-        completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
-        is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
-        eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
-        eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
-        completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
-
-        kl_div = ref_per_token_logps - per_token_logps
-        per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
-        ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
-        if args.loss_type == "cispo":
-            clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
-            per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
+        num_seqs = outputs.size(0)
+        mb = args.policy_micro_batch
+        if mb <= 0 or mb >= num_seqs:
+            per_token_logps, aux_loss = policy_token_logps(outputs, full_mask, logp_pos)
+            ref_per_token_logps = ref_token_logps(outputs, full_mask, logp_pos)
+            policy_loss = per_sequence_loss(per_token_logps, old_per_token_logps, ref_per_token_logps, advantages, completion_mask).mean()
+            loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
+            loss.backward()
         else:
-            clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
-            per_token_loss1 = ratio * advantages.unsqueeze(1)
-            per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
-            per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
-        policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
-        loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
-        loss.backward()
+            # 微批次：把 N 条序列切成若干份分别 forward/backward，梯度累加；
+            # 每份的 loss 按 (份内序列数 / N) 加权，总和与整批的 mean 等价
+            ref_per_token_logps = torch.cat([ref_token_logps(outputs[i:i + mb], full_mask[i:i + mb], logp_pos[i:i + mb])
+                                             for i in range(0, num_seqs, mb)])
+            starts = list(range(0, num_seqs, mb))
+            logps_chunks, loss, aux_loss = [], 0.0, 0.0
+            for k, i in enumerate(starts):
+                sl = slice(i, i + mb)
+                n = outputs[sl].size(0)
+                sync_ctx = model.no_sync() if (isinstance(model, DistributedDataParallel) and k < len(starts) - 1) else nullcontext()
+                with sync_ctx:
+                    mb_logps, mb_aux = policy_token_logps(outputs[sl], full_mask[sl], logp_pos[sl])
+                    mb_seq_loss = per_sequence_loss(mb_logps, old_per_token_logps[sl], ref_per_token_logps[sl], advantages[sl], completion_mask[sl])
+                    mb_loss = (mb_seq_loss.sum() / num_seqs + mb_aux * (n / num_seqs)) / args.accumulation_steps
+                    mb_loss.backward()
+                logps_chunks.append(mb_logps.detach())
+                loss = loss + mb_loss.detach()
+                aux_loss = aux_loss + mb_aux.detach() * (n / num_seqs)
+                del mb_logps, mb_aux, mb_seq_loss, mb_loss
+            per_token_logps = torch.cat(logps_chunks)
 
         if step % args.accumulation_steps == 0 or step == iters:
             if args.grad_clip > 0:
@@ -221,6 +256,8 @@ if __name__ == "__main__":
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
     parser.add_argument("--wandb_project", type=str, default="MiniMind-GRPO", help="wandb项目名")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile加速（0=否，1=是）")
+    parser.add_argument("--gradient_checkpointing", default=0, type=int, choices=[0, 1], help="是否对policy每层开启梯度检查点以省显存（0=否，1=是）")
+    parser.add_argument("--policy_micro_batch", default=0, type=int, help="policy前向/反向的微批次序列数（0=整批，不切分）")
     parser.add_argument("--debug_mode", action="store_true", help="是否打印训练调试采样")
     parser.add_argument("--debug_interval", type=int, default=20, help="debug模式下每隔多少step打印一次采样")
     parser.add_argument("--thinking_ratio", type=float, default=0.9, help="按概率开启thinking（0.0~1.0）")
@@ -260,6 +297,9 @@ if __name__ == "__main__":
     base_weight = args.from_weight
     # Policy模型
     model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+    if args.gradient_checkpointing:
+        model.model.gradient_checkpointing = True
+        Logger('gradient checkpointing enabled')
     # Reference模型
     ref_model, _ = init_model(lm_config, base_weight, device=args.device)
     ref_model = ref_model.eval().requires_grad_(False)
