@@ -124,6 +124,17 @@ class Attention(nn.Module):
         xq, xk, xv = (xq.transpose(1, 2), repeat_kv(xk, self.n_rep).transpose(1, 2), repeat_kv(xv, self.n_rep).transpose(1, 2))
         if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
             output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=self.dropout if self.training else 0.0, is_causal=self.is_causal)
+        elif self.flash:
+            # 有 padding 或 KV cache 时也走 SDPA(memory-efficient kernel)，避免手写路径保存 fp32 [B,H,L,L] 激活
+            kv_len = xk.shape[2]
+            q_pos = torch.arange(kv_len - seq_len, kv_len, device=x.device)
+            k_pos = torch.arange(kv_len, device=x.device)
+            attn_mask = (k_pos[None, :] <= q_pos[:, None]) if self.is_causal else torch.ones(seq_len, kv_len, dtype=torch.bool, device=x.device)
+            attn_mask = attn_mask[None, None]
+            if attention_mask is not None: attn_mask = attn_mask & attention_mask.bool()[:, None, None, -kv_len:]
+            # 左 padding 的 query 行会被全部屏蔽，SDPA 会输出 NaN：让每个 query 至少能看到自己(只影响 pad 位置的输出)
+            attn_mask = attn_mask | (k_pos[None, :] == q_pos[:, None])[None, None]
+            output = F.scaled_dot_product_attention(xq, xk, xv, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0.0)
         else:
             scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
             if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"), device=scores.device).triu(1)
